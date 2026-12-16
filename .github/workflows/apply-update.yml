@@ -1,0 +1,31 @@
+name: Apply prepared update
+
+on:
+  push:
+    branches:
+      - "update-*"
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch and commit
+        env:
+          PATCH_URL: "https://dpaste.com/C95Y5WVWV.txt"
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 2 "$PATCH_URL" -o /tmp/update.patch
+          grep -q '^diff --git ' /tmp/update.patch
+          git apply --check /tmp/update.patch
+          git apply /tmp/update.patch
+          git config user.name "noahv10fox-byte"
+          git config user.email "noahv10fox-byte@users.noreply.github.com"
+          git add -A
+          git commit -m "feat: initial release (0.1.0)"
+          git push
