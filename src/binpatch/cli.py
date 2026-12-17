@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .core import (
     BinpatchError,
+    Edit,
     Manifest,
     PatchReport,
     apply_edit,
@@ -23,6 +24,7 @@ from .core import (
     read_binary,
     sha256_hex,
     undo_edits,
+    validate_edit_layout,
 )
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -57,12 +59,20 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="new_bytes",
         help="replacement bytes in hex, e.g. '90 90' or '0x90,0x90'",
     )
-    apply_cmd.add_argument("--pattern", help="bytes to find in hex")
-    apply_cmd.add_argument("--replace", help="replacement bytes for --pattern")
+    apply_cmd.add_argument(
+        "--pattern",
+        action="append",
+        help="bytes to find in hex; repeat with --replace to apply several edits",
+    )
+    apply_cmd.add_argument(
+        "--replace",
+        action="append",
+        help="replacement bytes for the matching --pattern",
+    )
     apply_cmd.add_argument(
         "--match-index",
         type=int,
-        help="0-based occurrence to patch when --pattern matches more than once",
+        help="0-based occurrence to patch (only with a single --pattern)",
     )
     apply_cmd.add_argument(
         "--manifest",
@@ -138,20 +148,45 @@ def _run_apply(args: argparse.Namespace) -> int:
         raise BinpatchError(f"sha256 mismatch: expected {expected}, got {before_sha}")
 
     new_bytes = parse_hex_bytes(args.new_bytes) if args.new_bytes is not None else None
-    pattern = parse_hex_bytes(args.pattern) if args.pattern is not None else None
-    replacement = parse_hex_bytes(args.replace) if args.replace is not None else None
-    edit = build_edit(
-        data,
-        offset=args.offset,
-        new_bytes=new_bytes,
-        pattern=pattern,
-        replacement=replacement,
-        match_index=args.match_index,
-    )
-    patched = apply_edit(data, edit)
+    pattern_texts: list[str] = args.pattern or []
+    replace_texts: list[str] = args.replace or []
+    offset_mode = args.offset is not None or new_bytes is not None
+    pattern_mode = bool(pattern_texts or replace_texts)
+    edits = []
+    if offset_mode and pattern_mode:
+        raise BinpatchError("use either --offset/--bytes or --pattern/--replace, not both")
+    if not offset_mode and not pattern_mode:
+        raise BinpatchError("specify --offset with --bytes, or --pattern with --replace")
+    if pattern_mode:
+        if len(pattern_texts) != len(replace_texts):
+            raise BinpatchError("--pattern and --replace must be used together")
+        if args.match_index is not None and len(pattern_texts) != 1:
+            raise BinpatchError("--match-index requires exactly one --pattern")
+        for pattern_text, replace_text in zip(pattern_texts, replace_texts, strict=True):
+            edits.append(
+                build_edit(
+                    data,
+                    pattern=parse_hex_bytes(pattern_text),
+                    replacement=parse_hex_bytes(replace_text),
+                    match_index=args.match_index,
+                )
+            )
+    else:
+        edits.append(
+            build_edit(
+                data,
+                offset=args.offset,
+                new_bytes=new_bytes,
+                match_index=args.match_index,
+            )
+        )
+    validate_edit_layout(edits, len(data))
+    patched = data
+    for edit in edits:
+        patched = apply_edit(patched, edit)
     after_sha = sha256_hex(patched)
-    mode = "pattern" if args.pattern is not None else "offset"
-    manifest = make_manifest(str(file_path), mode, data, patched, (edit,))
+    mode = "pattern" if pattern_mode else "offset"
+    manifest = make_manifest(str(file_path), mode, data, patched, edits)
 
     if args.dry_run:
         status = "dry-run"
@@ -171,7 +206,7 @@ def _run_apply(args: argparse.Namespace) -> int:
             size_after=len(patched),
             sha256_before=before_sha,
             sha256_after=after_sha,
-            edits=(edit,),
+            edits=tuple(edits),
             manifest_path=manifest_label,
         )
     )
@@ -201,7 +236,10 @@ def _run_undo(args: argparse.Namespace) -> int:
             size_after=len(restored),
             sha256_before=current_sha,
             sha256_after=restored_sha,
-            edits=tuple(reversed(manifest.edits)),
+            edits=tuple(
+                Edit(offset=edit.offset, old=edit.new, new=edit.old)
+                for edit in reversed(manifest.edits)
+            ),
             manifest_path=str(manifest_path),
         )
     )

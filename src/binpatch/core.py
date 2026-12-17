@@ -70,9 +70,11 @@ def parse_hex_bytes(text: str) -> bytes:
     """Parse byte strings such as ``90 90``, ``0x90,0x91`` or ``\\x90\\x91``."""
 
     cleaned = text.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
     if not cleaned:
         raise BinpatchError("byte string must not be empty")
-    cleaned = re.sub(r"\\x|0[xX]", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\\[xX]|0[xX]", " ", cleaned)
     for separator in (",", ":", "_"):
         cleaned = cleaned.replace(separator, " ")
     cleaned = "".join(cleaned.split())
@@ -169,9 +171,30 @@ def build_edit(
     return Edit(offset=chosen, old=old, new=replacement)
 
 
+def validate_edit_layout(edits: tuple[Edit, ...] | list[Edit], size: int) -> None:
+    """Reject empty, unsorted, overlapping or out-of-range edit lists."""
+
+    if not edits:
+        raise BinpatchError("at least one edit is required")
+    ordered = sorted(edits, key=lambda edit: (edit.offset, len(edit.old)))
+    previous_end = 0
+    for edit in ordered:
+        if len(edit.old) != len(edit.new):
+            raise BinpatchError("edit changes the byte length")
+        if not edit.old or not edit.new:
+            raise BinpatchError("edit bytes must not be empty")
+        if edit.offset < 0 or edit.offset + len(edit.new) > size:
+            raise BinpatchError(f"edit at offset 0x{edit.offset:x} falls outside the file")
+        if edit.offset < previous_end:
+            raise BinpatchError(f"overlapping edits at offset 0x{edit.offset:x}")
+        previous_end = edit.offset + len(edit.new)
+
+
 def apply_edit(data: bytes, edit: Edit) -> bytes:
     """Return a copy of ``data`` with one edit applied."""
 
+    if len(edit.old) != len(edit.new):
+        raise BinpatchError("edit changes the byte length")
     if edit.offset < 0 or edit.offset + len(edit.old) > len(data):
         raise BinpatchError("edit falls outside the file")
     if data[edit.offset : edit.offset + len(edit.old)] != edit.old:
@@ -283,7 +306,10 @@ def manifest_from_dict(obj: Any) -> Manifest:
             raise BinpatchError(f"manifest edit {index} changes the byte length")
         if old == new:
             raise BinpatchError(f"manifest edit {index} does not change any bytes")
+        if size_after != size_before:
+            raise BinpatchError("manifest size_before and size_after must match")
         edits.append(Edit(offset=offset, old=old, new=new))
+    validate_edit_layout(edits, size_before)
     return Manifest(
         file=file_name,
         mode=mode,
@@ -295,13 +321,32 @@ def manifest_from_dict(obj: Any) -> Manifest:
     )
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise BinpatchError(f"manifest has duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> Any:
+    raise BinpatchError(f"manifest contains an invalid JSON constant: {value}")
+
+
 def load_manifest(path: Path) -> Manifest:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise BinpatchError(f"manifest {path} is not valid UTF-8") from exc
     except OSError as exc:
         raise BinpatchError(f"cannot read manifest {path}: {exc.strerror or exc}") from exc
     try:
-        raw = json.loads(text)
+        raw = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
     except json.JSONDecodeError as exc:
         raise BinpatchError(f"manifest {path} is not valid JSON: {exc.msg}") from exc
     return manifest_from_dict(raw)
@@ -324,10 +369,18 @@ def atomic_write(path: Path, data: bytes, *, mode_from: Path | None = None) -> N
         fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         if mode_from is not None:
             os.chmod(temp_name, stat.S_IMODE(mode_from.stat().st_mode))
         os.replace(temp_name, path)
         temp_name = None
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     except OSError as exc:
         raise BinpatchError(f"cannot write {path}: {exc.strerror or exc}") from exc
     finally:

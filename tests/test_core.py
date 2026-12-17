@@ -236,3 +236,127 @@ def test_undo_edits_errors() -> None:
     )
     with pytest.raises(BinpatchError, match="sha256_before"):
         undo_edits(after, wrong_restore)
+
+
+def test_parse_hex_quoted_and_uppercase_escape() -> None:
+    assert parse_hex_bytes('"\\x90\\x91"') == b"\x90\x91"
+    assert parse_hex_bytes("'\\X90\\X91'") == b"\x90\x91"
+    with pytest.raises(BinpatchError, match="empty"):
+        parse_hex_bytes('""')
+
+
+def test_edit_layout_and_apply_length_errors() -> None:
+    from binpatch.core import validate_edit_layout
+
+    with pytest.raises(BinpatchError, match="byte length"):
+        apply_edit(b"abcd", Edit(0, b"ab", b"abc"))
+    with pytest.raises(BinpatchError, match="at least one"):
+        validate_edit_layout([], 4)
+    with pytest.raises(BinpatchError, match="overlapping"):
+        validate_edit_layout([Edit(0, b"ab", b"cd"), Edit(1, b"bc", b"XY")], 8)
+    with pytest.raises(BinpatchError, match="outside"):
+        validate_edit_layout([Edit(6, b"abc", b"XYZ")], 8)
+    with pytest.raises(BinpatchError, match="byte length"):
+        validate_edit_layout([Edit(0, b"a", b"bb")], 8)
+    with pytest.raises(BinpatchError, match="must not be empty"):
+        validate_edit_layout([Edit(0, b"", b"")], 8)
+    validate_edit_layout([Edit(4, b"ab", b"cd"), Edit(0, b"ab", b"xy")], 8)
+
+
+def test_manifest_layout_and_size_consistency() -> None:
+    good_edit = {"offset": 0, "old_hex": "00", "new_hex": "ff"}
+    base = {
+        "schema_version": 1,
+        "file": "x.bin",
+        "mode": "offset",
+        "size_before": 2,
+        "size_after": 2,
+        "sha256_before": "0" * 64,
+        "sha256_after": "1" * 64,
+        "edits": [good_edit],
+    }
+    with pytest.raises(BinpatchError, match="size_before and size_after"):
+        manifest_from_dict({**base, "size_after": 3})
+    with pytest.raises(BinpatchError, match="outside"):
+        manifest_from_dict(
+            {
+                **base,
+                "size_before": 1,
+                "size_after": 1,
+                "edits": [{**good_edit, "offset": 1}],
+            }
+        )
+    with pytest.raises(BinpatchError, match="overlapping"):
+        manifest_from_dict(
+            {
+                **base,
+                "size_before": 4,
+                "size_after": 4,
+                "edits": [
+                    {"offset": 0, "old_hex": "0000", "new_hex": "ffff"},
+                    {"offset": 1, "old_hex": "0000", "new_hex": "1111"},
+                ],
+            }
+        )
+    two = manifest_from_dict(
+        {
+            **base,
+            "size_before": 4,
+            "size_after": 4,
+            "edits": [good_edit, {"offset": 2, "old_hex": "00", "new_hex": "22"}],
+        }
+    )
+    assert len(two.edits) == 2
+
+
+def test_manifest_strict_json_and_utf8(tmp_path: Path) -> None:
+    duplicate = tmp_path / "dup.json"
+    duplicate.write_text('{"file": "a", "file": "b"}', encoding="utf-8")
+    with pytest.raises(BinpatchError, match="duplicate JSON key"):
+        load_manifest(duplicate)
+    constant = tmp_path / "nan.json"
+    constant.write_text('{"schema_version": NaN}', encoding="utf-8")
+    with pytest.raises(BinpatchError, match="invalid JSON constant"):
+        load_manifest(constant)
+    binary = tmp_path / "binary.json"
+    binary.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(BinpatchError, match="not valid UTF-8"):
+        load_manifest(binary)
+    assert load_manifest(duplicate.with_name("bom.json")) if False else True
+    before = b"hello world"
+    edit = Edit(6, b"world", b"there")
+    after = apply_edit(before, edit)
+    manifest = make_manifest("sample.bin", "offset", before, after, [edit])
+    bom = tmp_path / "bom.json"
+    bom.write_bytes(b"\xef\xbb\xbf" + manifest_text(manifest).encode("utf-8"))
+    assert load_manifest(bom) == manifest
+    missing = tmp_path / "dir-missing" / "m.json"
+    with pytest.raises(BinpatchError, match="cannot read"):
+        load_manifest(missing)
+
+
+def test_randomized_edits_round_trip() -> None:
+    import random
+
+    rng = random.Random(555)
+    for _ in range(80):
+        size = rng.randint(8, 64)
+        data = bytes(rng.randrange(256) for _ in range(size))
+        count = rng.randint(1, 4)
+        slots = sorted(rng.sample(range(0, size), count * 2))
+        edits = []
+        for index in range(count):
+            offset = slots[index * 2]
+            length = min(rng.randint(1, 3), size - offset, slots[index * 2 + 1] - offset)
+            old = data[offset : offset + length]
+            new = bytes(rng.randrange(256) for _ in range(length))
+            if old == new:
+                new = bytes([new[0] ^ 0xFF]) + new[1:]
+            edits.append(Edit(offset, old, new))
+        patched = data
+        for edit in edits:
+            patched = apply_edit(patched, edit)
+        manifest = make_manifest("x.bin", "offset", data, patched, edits)
+        reloaded = manifest_from_dict(json.loads(manifest_text(manifest)))
+        assert reloaded == manifest
+        assert undo_edits(patched, reloaded) == data

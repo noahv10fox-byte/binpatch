@@ -261,7 +261,189 @@ def test_cli_missing_file_and_version(tmp_path: Path, capsys: pytest.CaptureFixt
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "binpatch 0.1.0"
+    assert capsys.readouterr().out.strip() == "binpatch 0.2.0"
     with pytest.raises(SystemExit) as exc:
         main(["undo"])
     assert exc.value.code == 2
+
+
+def test_apply_multiple_patterns_and_undo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "multi.bin"
+    target.write_bytes(b"xxABxxAByyCDyy")
+    manifest_path = tmp_path / "multi.bin.binpatch.json"
+    code = main(
+        [
+            "apply",
+            str(target),
+            "--pattern",
+            "4142",
+            "--replace",
+            "4344",
+            "--pattern",
+            "4344",
+            "--replace",
+            "4546",
+            "--pattern",
+            "4344",
+            "--replace",
+            "4748",
+            "--match-index",
+            "0",
+        ]
+    )  # --match-index with several patterns is rejected
+    assert code == 1
+    assert "exactly one --pattern" in capsys.readouterr().err
+
+    code = main(
+        [
+            "apply",
+            str(target),
+            "--pattern",
+            "4142",
+            "--replace",
+            "5152",
+            "--pattern",
+            "4344",
+            "--replace",
+            "5354",
+            "--match-index",
+            "1",
+        ]
+    )  # ambiguous second pattern is rejected too
+    assert code == 1
+    assert "exactly one --pattern" in capsys.readouterr().err
+    assert target.read_bytes() == b"xxABxxAByyCDyy"
+
+    code = main(
+        [
+            "apply",
+            str(target),
+            "--pattern",
+            "4142",
+            "--replace",
+            "5152",
+            "--pattern",
+            "4344",
+            "--replace",
+            "5354",
+        ]
+    )
+    assert code == 1
+    assert "matched 2 times" in capsys.readouterr().err
+    assert target.read_bytes() == b"xxABxxAByyCDyy"
+
+    target.write_bytes(b"xxAByyCDyy")
+    code = main(
+        [
+            "apply",
+            str(target),
+            "--pattern",
+            "4142",
+            "--replace",
+            "5152",
+            "--pattern",
+            "4344",
+            "--replace",
+            "5354",
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert target.read_bytes() == b"xxQRyySTyy"
+    assert out.count("old: ") == 2
+    assert "new: 5152" in out and "new: 5354" in out
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert len(manifest["edits"]) == 2
+    assert manifest["mode"] == "pattern"
+
+    assert main(["undo", str(target)]) == 0
+    out = capsys.readouterr().out
+    assert target.read_bytes() == b"xxAByyCDyy"
+    assert out.count("offset: ") == 2
+    assert "new: 4142" in out and "new: 4344" in out
+
+
+def test_apply_multiple_edits_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    target = tmp_path / "multi.bin"
+    target.write_bytes(b"xxABAByy")
+    assert main(["apply", str(target), "--pattern", "4142"]) == 1
+    assert "--pattern and --replace must be used together" in capsys.readouterr().err
+    assert (
+        main(
+            [
+                "apply",
+                str(target),
+                "--pattern",
+                "4142",
+                "--replace",
+                "5152",
+                "--pattern",
+                "4241",
+            ]
+        )
+        == 1
+    )
+    assert "--pattern and --replace must be used together" in capsys.readouterr().err
+    assert (
+        main(
+            [
+                "apply",
+                str(target),
+                "--pattern",
+                "4142",
+                "--replace",
+                "5152",
+                "--offset",
+                "0",
+                "--bytes",
+                "ff",
+            ]
+        )
+        == 1
+    )
+    assert "either --offset/--bytes or --pattern/--replace" in capsys.readouterr().err
+    overlapping = tmp_path / "overlap.bin"
+    overlapping.write_bytes(b"ABCABC")
+    # Two distinct single-match patterns whose occurrences overlap each other.
+    assert (
+        main(
+            [
+                "apply",
+                str(overlapping),
+                "--pattern",
+                "414243",
+                "--replace",
+                "515253",
+                "--pattern",
+                "4243",
+                "--replace",
+                "6263",
+                "--match-index",
+                "0",
+            ]
+        )
+        == 1
+    )
+    assert "exactly one --pattern" in capsys.readouterr().err
+    assert overlapping.read_bytes() == b"ABCABC"
+
+
+def test_apply_dry_run_manifest_duplicate_key_and_bom(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "sample.bin"
+    _sample(target)
+    assert main(["apply", str(target), "--offset", "0", "--bytes", "ff"]) == 0
+    capsys.readouterr()
+    manifest = tmp_path / "sample.bin.binpatch.json"
+    text = manifest.read_text(encoding="utf-8")
+    manifest.write_text(text.replace('"file":', '"file": "dup", "file":', 1), encoding="utf-8")
+    patched = target.read_bytes()
+    assert main(["undo", str(target)]) == 1
+    assert "duplicate JSON key" in capsys.readouterr().err
+    assert target.read_bytes() == patched
+    manifest.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    assert main(["undo", str(target)]) == 0
+    assert target.read_bytes()[0] == 0x00

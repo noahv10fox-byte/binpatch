@@ -2,18 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- Multiple pattern edits per `apply`: repeatable `--pattern`/`--replace` pairs
+  in one manifest, applied in order and undone in reverse order; overlapping
+  edits are rejected.
+- Strict manifest loading: duplicate JSON keys, `NaN`/`Infinity` constants,
+  invalid UTF-8 and inconsistent sizes or edit layout are rejected; a UTF-8
+  BOM is accepted.
+- Quoted byte strings (`"\\x90\\x91"`) and uppercase `\\X` escapes.
+- `undo` reports the reverse edit direction (old = patched bytes, new =
+  restored bytes).
+- Durable writes: file `fsync` before rename and best-effort directory
+  `fsync`.
+
+### Tests
+
+- Added tests for multi-edit apply/undo, manifest duplicate keys and BOM,
+  invalid constants and encoding, layout validation, edit length checks and
+  an 80-case randomized apply/manifest/undo round-trip loop.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
 
-- `apply` command for same-length patches by absolute offset or byte pattern.
-- Ambiguous pattern protection with `--match-index`, plus equal-length checks
-  and no-op rejection.
-- SHA-256 verification before patching (optional `--expect-sha256`) and after
-  patching.
-- JSON manifest with schema version, sizes, hashes and old/new bytes.
-- `undo` command that checks the patched hash and original hash before
-  restoring the file.
-- `--dry-run` for apply and undo, atomic file writes and permission
-  preservation.
-- Tests, CI, tag-driven release workflow and MIT license.
+- Same-length binary patching by offset or unique pattern, SHA-256 manifests,
+  verified undo, dry-run mode, atomic writes, tests, CI, release workflow and
+  MIT license.
