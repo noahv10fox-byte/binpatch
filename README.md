@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `binpatch` applies small byte patches to binary files by absolute offset or by
 byte pattern. It records the old and new bytes and the SHA-256 hash before and
@@ -149,6 +149,24 @@ and `new_hex`. Loading a manifest is strict: duplicate JSON keys, `NaN`/
 BOM is accepted, `size_before` and `size_after` must match, and edits must be
 same-length, non-empty, inside the file and non-overlapping.
 
+## Verification and batch replace (0.3.0)
+
+```sh
+# Replace every non-overlapping occurrence of a pattern
+binpatch apply demo.bin --pattern 4141 --replace 4242 --match-all --backup demo.bin.orig
+
+# Check whether a file is in its patched, original or modified state
+binpatch verify demo.bin
+binpatch verify demo.bin --json
+binpatch undo demo.bin
+```
+
+`--match-all` applies to each `--pattern` and cannot be combined with
+`--match-index`. Matches that overlap an earlier match are skipped.
+`--backup PATH` writes the original bytes before the patched file is replaced.
+`verify` exits 0 for the original or patched state and 1 for modified bytes or
+other errors.
+
 ## Limits
 
 - Edits are same-length byte replacements. `binpatch` does not insert, delete
@@ -167,6 +185,9 @@ same-length, non-empty, inside the file and non-overlapping.
   writes, inspect the files before retrying. The manifest is not removed by
   `undo`.
 - Use it only on files you own or are authorized to modify, and keep backups.
+
+- - `--match-all` skips overlapping matches; `verify` compares whole-file SHA-256
+  hashes, so any unrelated byte change reports `modified`.
 
 ## Development
 

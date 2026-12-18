@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections.abc import Sequence
@@ -17,6 +18,7 @@ from .core import (
     apply_edit,
     atomic_write,
     build_edit,
+    find_occurrences,
     load_manifest,
     make_manifest,
     manifest_text,
@@ -75,6 +77,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="0-based occurrence to patch (only with a single --pattern)",
     )
     apply_cmd.add_argument(
+        "--match-all",
+        action="store_true",
+        help="replace every occurrence of each --pattern instead of requiring one match",
+    )
+    apply_cmd.add_argument(
+        "--backup",
+        metavar="PATH",
+        help="write a copy of the original bytes to PATH before patching",
+    )
+    apply_cmd.add_argument(
         "--manifest",
         help="manifest path (default: <file>.binpatch.json)",
     )
@@ -102,6 +114,14 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="verify the undo and hashes without writing any file",
     )
+
+    verify_cmd = subparsers.add_parser(
+        "verify",
+        help="check whether a file is in its original or patched state",
+    )
+    verify_cmd.add_argument("file", help="binary file to check")
+    verify_cmd.add_argument("--manifest", help="manifest path (default: <file>.binpatch.json)")
+    verify_cmd.add_argument("--json", action="store_true", help="emit JSON")
     return parser
 
 
@@ -162,15 +182,33 @@ def _run_apply(args: argparse.Namespace) -> int:
             raise BinpatchError("--pattern and --replace must be used together")
         if args.match_index is not None and len(pattern_texts) != 1:
             raise BinpatchError("--match-index requires exactly one --pattern")
+        if args.match_all and args.match_index is not None:
+            raise BinpatchError("--match-all and --match-index cannot be combined")
         for pattern_text, replace_text in zip(pattern_texts, replace_texts, strict=True):
-            edits.append(
-                build_edit(
-                    data,
-                    pattern=parse_hex_bytes(pattern_text),
-                    replacement=parse_hex_bytes(replace_text),
-                    match_index=args.match_index,
+            pattern_bytes = parse_hex_bytes(pattern_text)
+            replacement_bytes = parse_hex_bytes(replace_text)
+            if args.match_all:
+                positions = find_occurrences(data, pattern_bytes)
+                if not positions:
+                    raise BinpatchError("pattern not found in file")
+                non_overlapping: list[int] = []
+                last_end = -1
+                for position in positions:
+                    if position < last_end:
+                        continue
+                    non_overlapping.append(position)
+                    last_end = position + len(pattern_bytes)
+                for position in non_overlapping:
+                    edits.append(build_edit(data, offset=position, new_bytes=replacement_bytes))
+            else:
+                edits.append(
+                    build_edit(
+                        data,
+                        pattern=pattern_bytes,
+                        replacement=replacement_bytes,
+                        match_index=args.match_index,
+                    )
                 )
-            )
     else:
         edits.append(
             build_edit(
@@ -192,6 +230,11 @@ def _run_apply(args: argparse.Namespace) -> int:
         status = "dry-run"
         manifest_label = "(not written)"
     else:
+        backup_path = Path(args.backup) if args.backup else None
+        if backup_path is not None:
+            if backup_path.resolve() in {file_path.resolve(), manifest_path.resolve()}:
+                raise BinpatchError("backup path must differ from the binary and manifest paths")
+            atomic_write(backup_path, data, mode_from=file_path)
         atomic_write(file_path, patched, mode_from=file_path)
         atomic_write(manifest_path, manifest_text(manifest).encode("utf-8"))
         status = "patched"
@@ -210,6 +253,8 @@ def _run_apply(args: argparse.Namespace) -> int:
             manifest_path=manifest_label,
         )
     )
+    if args.backup and not args.dry_run:
+        print(f"backup: {args.backup}")
     return 0
 
 
@@ -246,6 +291,41 @@ def _run_undo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_verify(args: argparse.Namespace) -> int:
+    file_path = Path(args.file)
+    manifest_path = Path(args.manifest) if args.manifest else _default_manifest(file_path)
+    _ensure_distinct(file_path, manifest_path)
+    manifest = load_manifest(manifest_path)
+    current = read_binary(file_path)
+    current_sha = sha256_hex(current)
+    if current_sha == manifest.sha256_after:
+        state = "patched"
+    elif current_sha == manifest.sha256_before:
+        state = "original"
+    else:
+        state = "modified"
+    ok = state != "modified"
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "file": str(file_path),
+                    "state": state,
+                    "ok": ok,
+                    "sha256": current_sha,
+                    "sha256_before": manifest.sha256_before,
+                    "sha256_after": manifest.sha256_after,
+                }
+            )
+        )
+    else:
+        print(f"file: {file_path}")
+        print(f"state: {state}")
+        print(f"ok: {'yes' if ok else 'no'}")
+        print(f"sha256: {current_sha}")
+    return 0 if ok else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -254,6 +334,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_apply(args)
         if args.command == "undo":
             return _run_undo(args)
+        if args.command == "verify":
+            return _run_verify(args)
     except BinpatchError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

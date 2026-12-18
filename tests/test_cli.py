@@ -261,7 +261,7 @@ def test_cli_missing_file_and_version(tmp_path: Path, capsys: pytest.CaptureFixt
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "binpatch 0.2.0"
+    assert capsys.readouterr().out.strip() == "binpatch 0.3.0"
     with pytest.raises(SystemExit) as exc:
         main(["undo"])
     assert exc.value.code == 2

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "binpatch"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reversible binary patches by offset or byte pattern with SHA-256 verification"
 readme = "README.md"
 requires-python = ">=3.10"

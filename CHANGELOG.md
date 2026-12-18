@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- Added `--match-all` to replace every non-overlapping occurrence of each
+  `--pattern`, and `--backup PATH` to keep a copy of the original bytes.
+- Added the `verify` subcommand (with `--json`) that reports `original`,
+  `patched` or `modified` and exits 1 for modified files.
+- New regression tests for match-all, backups, verify states and conflict
+  errors.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
